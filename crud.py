@@ -14,7 +14,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Tuple, Any
 
-from sqlalchemy import create_engine, func, and_, or_, desc
+from sqlalchemy import create_engine, func, and_, or_, desc, case, text
 from sqlalchemy.orm import sessionmaker, Session
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.declarative import declarative_base
@@ -33,8 +33,20 @@ if not DATABASE_URL:
     raise ValueError("DATABASE_URL not found in .env file")
 
 # SQLAlchemy setup
-engine = create_engine(DATABASE_URL, echo=False)
-SessionLocal = sessionmaker(bind=engine)
+try:
+    engine = create_engine(DATABASE_URL, echo=False, pool_pre_ping=True)
+    # Test connection
+    with engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+    SessionLocal = sessionmaker(bind=engine)
+    DATABASE_CONNECTED = True
+except Exception as e:
+    logger.warning(f"⚠️ Database not available: {e}")
+    # Create a dummy engine for demo mode
+    engine = None
+    SessionLocal = None
+    DATABASE_CONNECTED = False
+
 Base = declarative_base()
 
 
@@ -72,11 +84,10 @@ class Feedback(Base):
     student_id = Column(Integer, ForeignKey('student.student_id', ondelete='SET NULL'))
     course_id = Column(Integer, ForeignKey('course.course_id', ondelete='SET NULL'))
     comment = Column(Text)
-    comment_tsv = Column(String)  # For text search
     feedback_date = Column(DateTime, default=datetime.utcnow)
     source = Column(String(50), default='dataset')
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime)
+    updated_at = Column(DateTime)
 
 
 class Sentiment(Base):
@@ -86,9 +97,7 @@ class Sentiment(Base):
     feedback_id = Column(Integer, ForeignKey('feedback.feedback_id', ondelete='CASCADE'), unique=True)
     sentiment_label = Column(String(50))
     confidence = Column(Float, default=0.5)
-    is_suggestion = Column(Boolean, default=False)
-    model_used = Column(String(100))
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_date = Column(DateTime)
 
 
 class Aspect(Base):
@@ -96,11 +105,11 @@ class Aspect(Base):
     
     aspect_id = Column(Integer, primary_key=True)
     feedback_id = Column(Integer, ForeignKey('feedback.feedback_id', ondelete='CASCADE'))
-    aspect_term = Column(String(100))
+    aspect_name = Column(String(100))
+    sentiment = Column(String(50))
+    suggestion = Column(Text)
     aspect_category = Column(String(100))
-    aspect_sentiment = Column(String(50))
-    confidence = Column(Float, default=0.5)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_date = Column(DateTime)
 
 
 class FeedbackAudit(Base):
@@ -478,8 +487,6 @@ class FeedbackCRUD:
              .filter(Feedback.feedback_date >= cutoff_date)\
              .group_by(Course.course_id, Course.course_name).all()
             
-            from sqlalchemy import case
-            
             high_risk = []
             for course_id, course_name, total, neg_count in courses_with_feedback:
                 if total and total > 0:
@@ -543,6 +550,14 @@ class FeedbackCRUD:
 
 def get_crud_instance() -> FeedbackCRUD:
     """Get a CRUD instance."""
+    if not DATABASE_CONNECTED:
+        raise ConnectionError(
+            "⚠️ Database not available. Please:\n"
+            "1. Install and start PostgreSQL\n"
+            "2. Update DATABASE_URL in .env with correct credentials\n"
+            "3. Run: python db_check_and_patch.py\n"
+            "4. Restart the app"
+        )
     return FeedbackCRUD()
 
 

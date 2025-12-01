@@ -22,10 +22,11 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from dotenv import load_dotenv
+from sqlalchemy import text, func
 
-# Import CRUD
+# Import CRUD and DB Config
 sys.path.insert(0, os.path.dirname(__file__))
-from crud import get_crud_instance
+from db_config import get_database, DB_TYPE
 
 # Load environment
 load_dotenv()
@@ -61,7 +62,47 @@ st.markdown("""
 
 @st.cache_resource
 def get_crud():
-    return get_crud_instance()
+    try:
+        return get_database()
+    except ConnectionError as e:
+        return None  # Return None to signal database unavailable
+
+
+def show_setup_required():
+    """Show setup instructions when database is unavailable."""
+    st.warning("🔧 **Database Setup Required**")
+    st.markdown("""
+    The application needs PostgreSQL to be configured and running. Here's what to do:
+    
+    ### Step 1: Install PostgreSQL
+    - Download from [postgresql.org](https://www.postgresql.org/download/)
+    - Install with default settings (username: `postgres`, password: `postgres`)
+    - Ensure it's running
+    
+    ### Step 2: Verify .env Configuration
+    - The `.env` file has been created in your project folder
+    - Default config: `postgresql://postgres:postgres@localhost:5432/student_feedback_db`
+    - Update if your PostgreSQL credentials are different
+    
+    ### Step 3: Initialize Database
+    Open terminal and run:
+    ```bash
+    python db_check_and_patch.py
+    ```
+    This creates the database schema and tables.
+    
+    ### Step 4: Load Data
+    ```bash
+    python bulk_load.py
+    ```
+    This loads the NLPC-UOM student feedback dataset from HuggingFace.
+    
+    ### Step 5: Restart App
+    Refresh this page to see the dashboard with data!
+    
+    ---
+    **Need help?** Check the README.md or SETUP_GUIDE.md files in your project folder.
+    """)
 
 
 # ============================================================================
@@ -73,19 +114,65 @@ def page_dashboard():
     
     crud = get_crud()
     
+    if crud is None:
+        show_setup_required()
+        return
+    
     try:
-        # Get overall statistics
-        col1, col2, col3, col4 = st.columns(4)
-        
-        # These would be actual queries in production
-        with col1:
-            st.metric("Total Courses", "—", delta=None)
-        with col2:
-            st.metric("Total Students", "—", delta=None)
-        with col3:
-            st.metric("Total Feedback", "—", delta=None)
-        with col4:
-            st.metric("Average Sentiment", "—", delta=None)
+        # Get overall statistics from database
+        try:
+            # Query actual statistics
+            stats = {
+                'total_courses': 0,
+                'total_students': 0,
+                'total_feedback': 0,
+                'avg_sentiment': 0
+            }
+            
+            # Simplified approach - just show what we can query
+            col1, col2, col3, col4 = st.columns(4)
+            
+            with col1:
+                try:
+                    total_courses = crud.session.execute(text("SELECT COUNT(*) FROM course")).scalar()
+                    st.metric("Total Courses", total_courses)
+                except:
+                    st.metric("Total Courses", "—")
+                    
+            with col2:
+                try:
+                    total_students = crud.session.execute(text("SELECT COUNT(*) FROM student")).scalar()
+                    st.metric("Total Students", total_students)
+                except:
+                    st.metric("Total Students", "—")
+                    
+            with col3:
+                try:
+                    total_feedback = crud.session.execute(text("SELECT COUNT(*) FROM feedback")).scalar()
+                    st.metric("Total Feedback", total_feedback)
+                except:
+                    st.metric("Total Feedback", "—")
+                    
+            with col4:
+                try:
+                    avg_sentiment = crud.session.execute(text("SELECT AVG(confidence) FROM sentiment")).scalar()
+                    if avg_sentiment:
+                        st.metric("Avg Sentiment Confidence", f"{avg_sentiment:.2f}")
+                    else:
+                        st.metric("Avg Sentiment Confidence", "—")
+                except:
+                    st.metric("Avg Sentiment Confidence", "—")
+        except Exception as e:
+            st.warning(f"Could not load statistics: {e}")
+            col1, col2, col3, col4 = st.columns(4)
+            with col1:
+                st.metric("Total Courses", "—")
+            with col2:
+                st.metric("Total Students", "—")
+            with col3:
+                st.metric("Total Feedback", "—")
+            with col4:
+                st.metric("Average Sentiment", "—")
         
         st.divider()
         
@@ -114,7 +201,29 @@ def page_dashboard():
         
         # Recent feedback activity
         st.subheader("📝 Recent Activity")
-        st.info("Recent feedback and issues would appear here")
+        try:
+            from sqlalchemy import text, desc
+            # Get recent feedback with sentiment
+            recent = crud.session.execute(text("""
+                SELECT f.feedback_id, f.comment, f.feedback_date, s.sentiment_label, c.course_name
+                FROM feedback f
+                LEFT JOIN sentiment s ON f.feedback_id = s.feedback_id
+                LEFT JOIN course c ON f.course_id = c.course_id
+                ORDER BY f.feedback_date DESC
+                LIMIT 5
+            """)).fetchall()
+            
+            if recent:
+                for row in recent:
+                    feedback_id, comment, date, sentiment, course = row
+                    sentiment_color = "🟢" if sentiment == "positive" else "🔴" if sentiment == "negative" else "🟡"
+                    st.write(f"{sentiment_color} **{course}** - {date}")
+                    st.write(f"> {comment[:150]}...")
+                    st.divider()
+            else:
+                st.info("No feedback entries yet")
+        except Exception as e:
+            st.warning(f"Could not load recent activity: {str(e)[:50]}")
         
     except Exception as e:
         st.error(f"Error loading dashboard: {str(e)}")
@@ -131,6 +240,10 @@ def page_course_dashboard():
     st.title("🎓 Course Dashboard")
     
     crud = get_crud()
+    
+    if crud is None:
+        show_setup_required()
+        return
     
     try:
         # Course selector
@@ -243,6 +356,10 @@ def page_feedback_operations():
     
     crud = get_crud()
     
+    if crud is None:
+        show_setup_required()
+        return
+    
     try:
         operation = st.radio("Select Operation", ["Insert", "Update", "Delete"])
         
@@ -313,6 +430,19 @@ def page_feedback_operations():
 def page_admin_tools():
     st.title("🔧 Admin Tools")
     
+    crud = get_crud()
+    
+    if crud is None:
+        st.warning("🔧 **Database Setup Required**")
+        st.markdown("""
+        Admin tools require database connection. Please set up PostgreSQL first:
+        
+        1. Install PostgreSQL from [postgresql.org](https://www.postgresql.org/download/)
+        2. Run `python db_check_and_patch.py` in terminal
+        3. Then come back here
+        """)
+        return
+    
     st.warning("⚠️ These tools perform database operations. Use with caution.")
     
     # db_check_and_patch
@@ -322,7 +452,7 @@ def page_admin_tools():
             st.info("⏳ Running schema check and patch...")
             result = subprocess.run(
                 [sys.executable, "db_check_and_patch.py"],
-                cwd=os.path.dirname(__file__),
+                cwd=os.getcwd(),
                 capture_output=True,
                 text=True,
                 timeout=60
@@ -348,7 +478,7 @@ def page_admin_tools():
             st.info("⏳ Loading dataset from Hugging Face (this may take a while)...")
             result = subprocess.run(
                 [sys.executable, "bulk_load.py"],
-                cwd=os.path.dirname(__file__),
+                cwd=os.getcwd(),
                 capture_output=True,
                 text=True,
                 timeout=600
@@ -379,7 +509,7 @@ def page_admin_tools():
             
             result = subprocess.run(
                 args,
-                cwd=os.path.dirname(__file__),
+                cwd=os.getcwd(),
                 capture_output=True,
                 text=True,
                 timeout=300
@@ -402,6 +532,12 @@ def page_admin_tools():
 
 def page_custom_queries():
     st.title("🔍 Custom Queries (Read-Only)")
+    
+    crud = get_crud()
+    
+    if crud is None:
+        show_setup_required()
+        return
     
     st.warning("Only SELECT queries are allowed. No data modifications.")
     
